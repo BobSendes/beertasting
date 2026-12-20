@@ -1,0 +1,23 @@
+rules_version = '2';
+
+// Optionale Firestore-Regeln für HopfenRunde (falls das Tasting länger als die 30 Tage Testmodus läuft).
+// Einfach in Firebase Console -> Firestore Database -> Regeln einfügen und auf "Veröffentlichen" klicken.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /meta/{docId} {
+      allow read, write: if docId == 'event';
+    }
+    match /users/{userId} {
+      allow read, write: if true;
+    }
+    match /criteria/{criterionId} {
+      allow read, write: if true;
+    }
+    match /beers/{beerId} {
+      allow read, write: if true;
+    }
+    match /votes/{voteId} {
+      allow read, write: if true;
+    }
+  }
+}
