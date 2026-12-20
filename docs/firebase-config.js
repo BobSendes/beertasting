@@ -1,20 +1,17 @@
 /**
- * FIREBASE KONFIGURATION
+ * FIREBASE KONFIGURATION (Projekt: hopfenrunde-tasting)
  * ----------------------
- * Trage hier die 6 Werte aus deinem Firebase-Projekt ein:
- * Firebase Console -> Projekteinstellungen -> Deine Apps -> Web-App (</>) -> SDK-Setup
- *
- * Hinweis: Diese Werte dürfen öffentlich in deinem GitHub-Pages-Repo stehen –
- * sie identifizieren nur dein Firebase-Projekt.
+ * Hinweis: Diese Werte sind öffentliche Web-SDK-Identifikatoren und dürfen im
+ * GitHub-Pages-Repo stehen.
  */
 
 export const firebaseConfig = {
-  apiKey: "HIER_API_KEY_EINFUEGEN",
-  authDomain: "DEIN-PROJEKT.firebaseapp.com",
-  projectId: "DEIN-PROJEKT",
-  storageBucket: "DEIN-PROJEKT.firebasestorage.app",
-  messagingSenderId: "000000000000",
-  appId: "1:000000000000:web:000000000000",
+  apiKey: "AIzaSyBP4Emw4oZQSp8YNIPjwCQxIx211bIGulc",
+  authDomain: "hopfenrunde-tasting.firebaseapp.com",
+  projectId: "hopfenrunde-tasting",
+  storageBucket: "hopfenrunde-tasting.firebasestorage.app",
+  messagingSenderId: "597969663554",
+  appId: "1:597969663554:web:90ad05e496bd4ae2465fdb",
 };
 
 export function isFirebaseConfigured() {
