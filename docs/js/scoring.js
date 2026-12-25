@@ -89,6 +89,7 @@ export function computeResults({
       style: beer.style || "",
       abv: beer.abv || "",
       notes: beer.notes || "",
+      imageData: beer.imageData || "",
       ownerId: beer.ownerId,
       ownerName,
       roundNumber: beer.roundNumber ?? null,

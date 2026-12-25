@@ -1,31 +1,77 @@
 import { firebaseConfig, isFirebaseConfigured } from "../firebase-config.js";
 import { FirestoreBackend, LocalDemoBackend } from "./backend.js";
+import { compressBeerImage } from "./image.js";
 import { renderQrInto } from "./qr.js";
 import { buildCsvExport, computeResults } from "./scoring.js";
 
-const SESSION_KEY = "hopfenrunde_user_id";
+const SESSIONS_KEY = "hopfenrunde_sessions_v2";
+const INTRO_SEEN_KEY = "hopfenrunde_intro_seen";
 
 const store = {
   backend: null,
+  tastingsList: [],
+  currentTastingId: null,
   raw: null,
   state: null,
   connectionError: null,
   needsFirebaseConfig: false,
+
+  // Navigation & UI state
+  hubCreateOpen: false,
   activeTab: "main", // 'main' | 'secondary' | 'admin'
+  adminSubTab: "control", // 'control' | 'rules' | 'people' | 'rounds'
   authMode: "register", // 'register' | 'login'
   editingBeerId: null,
   editingCriterionId: null,
   selectedBeerIdForVote: null,
+  showNewRoundModal: false,
+
+  // Image upload draft state (for add/edit beer form)
+  pendingBeerImage: undefined, // undefined = untouched on edit, "" = removed, "data:..." = new image
+  pendingAdminBeerImage: "",
+
+  // Voting drafts
   draftVotes: {},
   dirtyBeerIds: new Set(),
+
+  // Real-time transition tracking
   lastStatus: null,
   lastActiveBeerId: null,
   lastRevealStage: 0,
-  hasLoadedOnce: false,
+  hasLoadedRoomOnce: false,
 };
 
 // ---------------------------------------------------------------------------
-// Helpers
+// Per-Tasting Session Persistence (supports participating in multiple tastings!)
+// ---------------------------------------------------------------------------
+
+function loadSessionsMap() {
+  try {
+    return JSON.parse(localStorage.getItem(SESSIONS_KEY) || "{}") || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveSessionForTasting(tastingId, info) {
+  const map = loadSessionsMap();
+  map[tastingId] = { ...info, updatedAt: new Date().toISOString() };
+  localStorage.setItem(SESSIONS_KEY, JSON.stringify(map));
+}
+
+function getSessionForTasting(tastingId) {
+  if (!tastingId) return null;
+  return loadSessionsMap()[tastingId] || null;
+}
+
+function removeSessionForTasting(tastingId) {
+  const map = loadSessionsMap();
+  delete map[tastingId];
+  localStorage.setItem(SESSIONS_KEY, JSON.stringify(map));
+}
+
+// ---------------------------------------------------------------------------
+// Helpers & URL Routing
 // ---------------------------------------------------------------------------
 
 function esc(str) {
@@ -41,10 +87,20 @@ function getQueryParam(key) {
   return (new URLSearchParams(window.location.search).get(key) || "").trim();
 }
 
+function updateUrlParams({ t = null, join = null } = {}) {
+  const url = new URL(window.location.href);
+  if (t) url.searchParams.set("t", t);
+  else url.searchParams.delete("t");
+  if (join) url.searchParams.set("join", join);
+  else url.searchParams.delete("join");
+  window.history.replaceState({}, "", url.toString());
+}
+
 function getInviteUrl() {
-  const code = store.state?.event?.inviteCode || "";
+  const ev = store.state?.event;
+  if (!ev || !store.currentTastingId) return window.location.origin + window.location.pathname;
   const base = `${window.location.origin}${window.location.pathname}`;
-  return `${base}?join=${encodeURIComponent(code)}`;
+  return `${base}?t=${encodeURIComponent(store.currentTastingId)}&join=${encodeURIComponent(ev.inviteCode)}`;
 }
 
 function toast(message, type = "info") {
@@ -73,8 +129,106 @@ function downloadFile(filename, content, mimeType) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function formatStatusBadge(status) {
+  if (status === "live") return { label: "Live", cls: "pill-green" };
+  if (status === "finished") return { label: "Siegerehrung 🏆", cls: "pill-amber" };
+  return { label: "Anmeldung", cls: "pill-terracotta" };
+}
+
 // ---------------------------------------------------------------------------
-// Confetti (for Top-3 Podium / 1st Place Reveal)
+// Intro Video Player
+// ---------------------------------------------------------------------------
+
+function showIntroVideo({ force = false } = {}) {
+  if (!force) {
+    if (getQueryParam("skipIntro") === "1") return;
+    if (sessionStorage.getItem(INTRO_SEEN_KEY) === "1") return;
+  }
+
+  const overlay = document.getElementById("intro-overlay");
+  const video = document.getElementById("intro-video");
+  const soundBtn = document.getElementById("intro-sound-btn");
+  const skipBtn = document.getElementById("intro-skip-btn");
+  if (!overlay || !video) return;
+
+  const closeIntro = () => {
+    sessionStorage.setItem(INTRO_SEEN_KEY, "1");
+    video.pause();
+    overlay.classList.add("fading");
+    setTimeout(() => {
+      overlay.classList.add("hidden");
+      overlay.classList.remove("fading");
+    }, 320);
+  };
+
+  overlay.classList.remove("hidden", "fading");
+  soundBtn.classList.add("hidden");
+  video.currentTime = 0;
+
+  // Bind one-time listeners cleanly
+  video.onended = closeIntro;
+  video.onerror = closeIntro;
+  skipBtn.onclick = closeIntro;
+
+  soundBtn.onclick = async () => {
+    video.muted = false;
+    video.currentTime = 0;
+    soundBtn.classList.add("hidden");
+    try {
+      await video.play();
+    } catch (_) {}
+  };
+
+  // Try playing with sound first (works when triggered by user click like Replay)
+  video.muted = !force;
+  const playPromise = video.play();
+  if (playPromise && typeof playPromise.then === "function") {
+    playPromise
+      .then(() => {
+        if (video.muted) {
+          soundBtn.classList.remove("hidden");
+        }
+      })
+      .catch(async () => {
+        // Browser blocked unmuted autoplay -> start muted and show prominent sound button
+        video.muted = true;
+        soundBtn.classList.remove("hidden");
+        try {
+          await video.play();
+        } catch (_) {
+          // Even muted autoplay blocked -> user can press sound or skip
+        }
+      });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Lightbox for Beer Photos
+// ---------------------------------------------------------------------------
+
+function openLightbox(src, caption = "") {
+  const box = document.getElementById("lightbox");
+  const img = document.getElementById("lightbox-img");
+  const cap = document.getElementById("lightbox-caption");
+  if (!box || !img) return;
+  img.src = src;
+  cap.textContent = caption;
+  box.classList.remove("hidden");
+}
+
+function initLightbox() {
+  const box = document.getElementById("lightbox");
+  const closeBtn = document.getElementById("lightbox-close");
+  if (!box) return;
+  const close = () => box.classList.add("hidden");
+  closeBtn?.addEventListener("click", close);
+  box.addEventListener("click", (e) => {
+    if (e.target === box) close();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Confetti (retro colors matching the intro!)
 // ---------------------------------------------------------------------------
 
 let confettiAnim = null;
@@ -85,11 +239,11 @@ function launchConfetti() {
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
 
-  const colors = ["#fbbf24", "#f59e0b", "#fde047", "#ffffff", "#fb923c", "#34d399"];
+  const colors = ["#F4C443", "#D9772E", "#BD4B2E", "#2E7D4F", "#FAD45B", "#2A1A12"];
   const pieces = Array.from({ length: 130 }, () => ({
     x: Math.random() * canvas.width,
     y: -20 - Math.random() * canvas.height * 0.45,
-    w: 6 + Math.random() * 7,
+    w: 7 + Math.random() * 7,
     h: 9 + Math.random() * 9,
     vx: (Math.random() - 0.5) * 4.5,
     vy: 2.5 + Math.random() * 4.2,
@@ -127,25 +281,11 @@ function launchConfetti() {
 }
 
 // ---------------------------------------------------------------------------
-// Derived View State from Real-Time Snapshot
+// Derived State from Active Tasting Snapshot
 // ---------------------------------------------------------------------------
 
 function deriveState(raw) {
-  if (!raw || !raw.event) {
-    return {
-      initialized: false,
-      event: null,
-      me: null,
-      participants: [],
-      criteria: [],
-      beers: [],
-      myVotes: {},
-      activeBeer: null,
-      drawSummary: null,
-      results: null,
-      fullResults: null,
-    };
-  }
+  if (!raw || !raw.tastingId || !raw.event) return null;
 
   const event = raw.event;
   const users = [...raw.users].sort((a, b) => {
@@ -154,8 +294,8 @@ function deriveState(raw) {
   });
   const usersById = new Map(users.map((u) => [u.id, u]));
 
-  const savedUserId = localStorage.getItem(SESSION_KEY);
-  const meRaw = savedUserId ? usersById.get(savedUserId) : null;
+  const savedSession = getSessionForTasting(raw.tastingId);
+  const meRaw = savedSession?.userId ? usersById.get(savedSession.userId) : null;
   const me = meRaw ? { id: meRaw.id, name: meRaw.name, isAdmin: Boolean(meRaw.isAdmin) } : null;
 
   const criteria = [...raw.criteria].sort(
@@ -170,7 +310,6 @@ function deriveState(raw) {
     return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
   });
 
-  // Map voters per beer
   const votersByBeer = new Map();
   for (const v of raw.votes) {
     if (!votersByBeer.has(v.beerId)) votersByBeer.set(v.beerId, new Set());
@@ -287,7 +426,7 @@ function deriveState(raw) {
   }
 
   return {
-    initialized: true,
+    tastingId: raw.tastingId,
     event,
     me,
     participants,
@@ -324,10 +463,16 @@ function getDraftForBeer(beerId) {
   return store.draftVotes[beerId];
 }
 
-function handleSnapshotUpdate(raw) {
+function handleRoomSnapshot(raw) {
   store.raw = raw;
   const next = deriveState(raw);
   store.state = next;
+
+  if (!next) {
+    render();
+    return;
+  }
+
   syncDraftVotes(next);
 
   const newStatus = next.event?.status || null;
@@ -339,8 +484,11 @@ function handleSnapshotUpdate(raw) {
 
   const newActiveId = next.event?.activeBeerId || null;
   if (newActiveId && newActiveId !== store.lastActiveBeerId) {
-    if (store.hasLoadedOnce && newStatus === "live" && next.activeBeer) {
-      toast(`🎲 Runde ${next.activeBeer.roundNumber}: ${next.activeBeer.name} (von ${next.activeBeer.ownerName})!`, "success");
+    if (store.hasLoadedRoomOnce && newStatus === "live" && next.activeBeer) {
+      toast(
+        `🎲 Runde ${next.activeBeer.roundNumber}: ${next.activeBeer.name} (von ${next.activeBeer.ownerName})!`,
+        "success"
+      );
       store.selectedBeerIdForVote = null;
     }
     store.lastActiveBeerId = newActiveId;
@@ -353,36 +501,62 @@ function handleSnapshotUpdate(raw) {
     launchConfetti();
   }
   store.lastRevealStage = stage;
-  store.hasLoadedOnce = true;
+  store.hasLoadedRoomOnce = true;
 
   render();
 }
 
+async function enterTasting(tastingId, { joinCode = null } = {}) {
+  store.currentTastingId = tastingId;
+  store.activeTab = "main";
+  store.adminSubTab = "control";
+  store.editingBeerId = null;
+  store.editingCriterionId = null;
+  store.pendingBeerImage = undefined;
+  store.selectedBeerIdForVote = null;
+  store.draftVotes = {};
+  store.dirtyBeerIds.clear();
+  store.lastStatus = null;
+  store.lastActiveBeerId = null;
+  store.lastRevealStage = 0;
+  store.hasLoadedRoomOnce = false;
+
+  updateUrlParams({ t: tastingId, join: joinCode });
+  await store.backend.openTasting(tastingId);
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function leaveToHub() {
+  store.backend.closeTasting();
+  store.currentTastingId = null;
+  store.state = null;
+  store.raw = null;
+  store.hubCreateOpen = false;
+  updateUrlParams({ t: null, join: null });
+  render();
+}
+
 // ---------------------------------------------------------------------------
-// Render: Firebase Not Configured Yet Screen
+// Render: Firebase Not Configured / Connection Error
 // ---------------------------------------------------------------------------
 
 function renderFirebaseSetupGuide() {
   return `
     <main class="main-content" style="justify-content:center; padding-top: 24px;">
       <div style="text-align:center;">
-        <div style="font-size: 52px; line-height: 1;">🍺</div>
-        <h1 style="margin: 10px 0 4px; font-size: 1.7rem;">HopfenRunde</h1>
-        <p class="muted small" style="margin:0;">Fast fertig! Verbinde jetzt dein kostenloses Firebase-Projekt.</p>
+        <div class="retro-badge-ring">🍺</div>
+        <h1 class="retro-wordmark">HopfenRunde</h1>
+        <p class="muted small" style="margin:0;">Verbinde dein kostenloses Firebase-Projekt.</p>
       </div>
-
       <div class="card card-highlight form-stack">
         <div class="section-label">In 3 Minuten online</div>
         <ol class="step-list">
-          <li>Öffne <strong>console.firebase.google.com</strong> und erstelle ein neues Projekt (kostenlos, Spark-Tarif).</li>
-          <li>Klicke links auf <strong>Firestore Database → Datenbank erstellen</strong> und wähle <strong>Im Testmodus starten</strong>.</li>
-          <li>Klicke auf das <strong>Web-Symbol (&lt;/&gt;)</strong>, registriere die App und kopiere die <code>firebaseConfig</code>-Werte in die Datei <code>docs/firebase-config.js</code>.</li>
+          <li>Öffne <strong>console.firebase.google.com</strong> und erstelle ein kostenloses Projekt.</li>
+          <li>Erstelle eine <strong>Firestore Database</strong> im <strong>Testmodus</strong>.</li>
+          <li>Trage die <code>firebaseConfig</code>-Werte in <code>docs/firebase-config.js</code> ein.</li>
         </ol>
-        <p class="tiny muted" style="margin:0;">
-          Eine ausführliche Anleitung findest du auch in <code>docs/DEPLOY-ANLEITUNG.md</code>.
-        </p>
         <button type="button" id="start-demo-btn" class="btn btn-primary btn-full">
-          🧪 Erst mal lokal im Demo-Modus ausprobieren
+          🧪 Lokal im Demo-Modus ausprobieren
         </button>
       </div>
     </main>
@@ -392,18 +566,10 @@ function renderFirebaseSetupGuide() {
 function renderConnectionError() {
   return `
     <main class="main-content" style="justify-content:center; padding-top: 24px;">
-      <div class="card form-stack">
+      <div class="card card-highlight form-stack">
         <div class="section-label">Verbindungsproblem mit Firebase</div>
         <h2 class="card-title">Firestore konnte nicht erreicht werden</h2>
         <div class="notice notice-red">${esc(store.connectionError)}</div>
-        <p class="small muted" style="margin:0;">
-          Prüfe bitte in der Firebase Console:
-        </p>
-        <ol class="step-list">
-          <li>Wurde unter <strong>Firestore Database</strong> bereits eine Datenbank erstellt?</li>
-          <li>Stehen die Regeln auf <strong>Testmodus</strong> (oder den Regeln aus <code>docs/firestore.rules</code>)?</li>
-          <li>Stimmen <code>apiKey</code> und <code>projectId</code> in <code>docs/firebase-config.js</code>?</li>
-        </ol>
         <button type="button" class="btn btn-primary btn-full" onclick="location.reload()">🔄 Erneut versuchen</button>
       </div>
     </main>
@@ -411,52 +577,157 @@ function renderConnectionError() {
 }
 
 // ---------------------------------------------------------------------------
-// Render: Setup & Auth Screens
+// Render: Multi-Tasting Hub ("Runden-Auswahl & Neue Runde erstellen")
 // ---------------------------------------------------------------------------
 
-function renderSetupScreen() {
+function renderNewTastingForm({ id = "create-tasting-form", showCloneOption = false, defaultAdminName = "" } = {}) {
   return `
-    <main class="main-content" style="justify-content:center; padding-top: 24px;">
-      <div style="text-align:center; margin-bottom: 6px;">
-        <div style="font-size: 54px; line-height: 1;">🍺</div>
-        <h1 style="margin: 10px 0 4px; font-size: 1.75rem;">HopfenRunde</h1>
-        <p class="muted small" style="margin: 0;">Richte dein Biertasting in 30 Sekunden ein.</p>
+    <form id="${id}" class="form-stack">
+      <div class="field">
+        <label for="new-title">Name der Tasting-Runde *</label>
+        <input id="new-title" type="text" required placeholder="z. B. Sommer-Biertasting 2026" />
+      </div>
+      <div class="field">
+        <label for="new-desc">Kurze Info / Treffpunkt (optional)</label>
+        <textarea id="new-desc" placeholder="z. B. Jeder bringt 3 Biere mit – Samstag ab 19 Uhr!"></textarea>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="new-admin-name">Dein Admin-Name *</label>
+          <input id="new-admin-name" type="text" required value="${esc(defaultAdminName)}" placeholder="z. B. Ben" />
+        </div>
+        <div class="field">
+          <label for="new-admin-pin">Deine Admin-PIN (min. 4 Zeichen) *</label>
+          <input id="new-admin-pin" type="password" inputmode="numeric" required minlength="4" placeholder="z. B. 1234" />
+        </div>
       </div>
 
-      <form id="setup-form" class="card form-stack">
-        <div class="section-label">1. Event-Details</div>
-        <div class="field">
-          <label for="setup-title">Titel des Tastings *</label>
-          <input id="setup-title" type="text" required value="Großes Biertasting" placeholder="z. B. Sommer-Biertasting 2026" />
-        </div>
-        <div class="field">
-          <label for="setup-desc">Kurze Info / Treffpunkt (optional)</label>
-          <textarea id="setup-desc" placeholder="z. B. Jeder bringt 3 Biere mit – Samstag ab 19 Uhr!"></textarea>
-        </div>
+      <label class="checkbox-row">
+        <input id="new-hide-others" type="checkbox" checked />
+        <span class="small"><strong>🙈 Geheim-Modus:</strong> Teilnehmer sehen vor der Auslosung nicht die Biere der anderen</span>
+      </label>
 
-        <div class="divider"></div>
-        <div class="section-label">2. Dein Admin-Zugang</div>
-        <div class="form-row">
-          <div class="field">
-            <label for="setup-admin-name">Dein Name *</label>
-            <input id="setup-admin-name" type="text" required placeholder="z. B. Ben" />
-          </div>
-          <div class="field">
-            <label for="setup-admin-pin">Deine Admin-PIN (min. 4 Zeichen) *</label>
-            <input id="setup-admin-pin" type="password" inputmode="numeric" required minlength="4" placeholder="z. B. 1234" />
-          </div>
-        </div>
+      <label class="checkbox-row">
+        <input id="new-self-rate" type="checkbox" />
+        <span class="small">Teilnehmer dürfen auch ihr <strong>eigenes</strong> Bier bewerten</span>
+      </label>
 
+      ${showCloneOption ? `
         <label class="checkbox-row">
-          <input id="setup-self-rate" type="checkbox" />
-          <span class="small">Teilnehmer dürfen auch ihr <strong>eigenes</strong> Bier bewerten</span>
+          <input id="new-clone-criteria" type="checkbox" checked />
+          <span class="small">Bewertungsfaktoren aus der aktuellen Runde übernehmen</span>
         </label>
+      ` : ""}
 
-        <button type="submit" class="btn btn-primary btn-full">🍻 Tasting erstellen & starten</button>
+      <button type="submit" class="btn btn-primary btn-full">🍻 Neue Runde erstellen</button>
+    </form>
+  `;
+}
+
+function renderHubScreen() {
+  const sessions = loadSessionsMap();
+  const allTastings = store.tastingsList || [];
+  const myTastings = allTastings.filter((t) => Boolean(sessions[t.id]));
+  const otherTastings = allTastings.filter((t) => !sessions[t.id]);
+
+  return `
+    ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus (nur dieser Browser)</div>` : ""}
+    <main class="main-content" style="padding-top: 20px;">
+      <div style="text-align:center;">
+        <div class="retro-badge-ring">🍺</div>
+        <h1 class="retro-wordmark">HopfenRunde</h1>
+        <p class="muted small" style="margin:0 0 8px;">Tritt einer Biertasting-Runde bei oder starte eine neue!</p>
+        <button type="button" id="replay-intro-btn" class="icon-chip">🎬 Intro abspielen</button>
+      </div>
+
+      <!-- 1. Join by Invite Code -->
+      <form id="hub-join-form" class="card card-highlight form-stack">
+        <div class="section-label">Per Einladungs-Code beitreten</div>
+        <div style="display:flex; gap:8px;">
+          <input id="hub-join-code" type="text" required placeholder="Code z. B. 7K4P9Q" style="text-transform:uppercase; letter-spacing:0.14em; font-weight:800;" />
+          <button type="submit" class="btn btn-primary" style="flex-shrink:0;">Beitreten →</button>
+        </div>
       </form>
+
+      <!-- 2. My Saved / Joined Tastings -->
+      ${myTastings.length > 0 ? `
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Deine Runden (${myTastings.length})</h2>
+          </div>
+          <div class="list">
+            ${myTastings.map((t) => {
+              const sess = sessions[t.id];
+              const badge = formatStatusBadge(t.status);
+              return `
+                <div class="list-item">
+                  <div class="item-main">
+                    <div class="pills" style="margin-bottom:4px;">
+                      <span class="pill ${badge.cls}">${badge.label}</span>
+                      ${sess?.isAdmin ? `<span class="admin-badge">Admin</span>` : ""}
+                      ${t.hideOtherBeersBeforeDraw ? `<span class="pill">🙈 Geheim</span>` : ""}
+                    </div>
+                    <div class="item-title">${esc(t.title)}</div>
+                    <div class="tiny muted">Angemeldet als <strong>${esc(sess?.name || "Gast")}</strong> · Code: ${esc(t.inviteCode)}</div>
+                  </div>
+                  <div class="item-actions">
+                    <button type="button" class="btn btn-primary btn-sm" data-open-tasting="${esc(t.id)}">Öffnen →</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
+
+      <!-- 3. Create New Independent Tasting -->
+      <div class="card">
+        <div class="card-header" style="margin-bottom: ${store.hubCreateOpen ? "12px" : "0"};">
+          <div>
+            <h2 class="card-title">Neue Tasting-Runde anlegen</h2>
+            <div class="tiny muted">Unabhängige Runde mit eigenem Link, Faktoren & Siegerehrung</div>
+          </div>
+          <button type="button" id="toggle-hub-create" class="btn ${store.hubCreateOpen ? "btn-secondary" : "btn-terracotta"} btn-sm">
+            ${store.hubCreateOpen ? "Zuklappen" : "➕ Neu"}
+          </button>
+        </div>
+        ${store.hubCreateOpen ? renderNewTastingForm({ id: "create-tasting-form" }) : ""}
+      </div>
+
+      <!-- 4. Other existing tastings (click to log in / join with code) -->
+      ${otherTastings.length > 0 ? `
+        <div class="card">
+          <div class="card-header">
+            <h3 class="card-title">Weitere aktive Runden (${otherTastings.length})</h3>
+          </div>
+          <div class="list">
+            ${otherTastings.map((t) => {
+              const badge = formatStatusBadge(t.status);
+              return `
+                <div class="list-item">
+                  <div class="item-main">
+                    <div class="pills" style="margin-bottom:4px;">
+                      <span class="pill ${badge.cls}">${badge.label}</span>
+                    </div>
+                    <div class="item-title">${esc(t.title)}</div>
+                    <div class="tiny muted">Admin: ${esc(t.adminName || "Host")}</div>
+                  </div>
+                  <div class="item-actions">
+                    <button type="button" class="btn btn-secondary btn-sm" data-open-tasting="${esc(t.id)}">Auswählen</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}
     </main>
   `;
 }
+
+// ---------------------------------------------------------------------------
+// Render: Auth Screen inside a specific Tasting
+// ---------------------------------------------------------------------------
 
 function renderAuthScreen() {
   const ev = store.state.event;
@@ -464,14 +735,20 @@ function renderAuthScreen() {
   const isReg = store.authMode === "register";
 
   return `
-    <main class="main-content" style="justify-content:center; padding-top: 24px;">
+    ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus</div>` : ""}
+    <main class="main-content" style="justify-content:center; padding-top: 18px;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <button type="button" id="back-to-hub-btn" class="icon-chip">← Alle Runden</button>
+        <button type="button" id="replay-intro-btn" class="icon-chip">🎬 Intro</button>
+      </div>
+
       <div style="text-align:center;">
-        <div style="font-size: 50px; line-height: 1;">🍻</div>
-        <h1 style="margin: 10px 0 4px; font-size: 1.65rem;">${esc(ev.title)}</h1>
+        <div class="retro-badge-ring">🍻</div>
+        <h1 class="retro-wordmark" style="font-size:1.55rem;">${esc(ev.title)}</h1>
         ${ev.description ? `<p class="muted small" style="margin: 4px 0 0;">${esc(ev.description)}</p>` : ""}
       </div>
 
-      <div class="card">
+      <div class="card card-highlight">
         <div class="segmented">
           <button type="button" class="${isReg ? "active" : ""}" data-auth-mode="register">Neu anmelden</button>
           <button type="button" class="${!isReg ? "active" : ""}" data-auth-mode="login">Einloggen</button>
@@ -481,7 +758,7 @@ function renderAuthScreen() {
           <form id="register-form" class="form-stack">
             <div class="field">
               <label for="reg-code">Einladungs-Code *</label>
-              <input id="reg-code" type="text" required value="${esc(prefillCode)}" placeholder="z. B. 7K4P9Q" style="text-transform:uppercase; letter-spacing:0.12em;" />
+              <input id="reg-code" type="text" required value="${esc(prefillCode)}" placeholder="z. B. 7K4P9Q" style="text-transform:uppercase; letter-spacing:0.12em; font-weight:800;" />
             </div>
             <div class="field">
               <label for="reg-name">Dein Name *</label>
@@ -491,7 +768,6 @@ function renderAuthScreen() {
               <label for="reg-pin">Persönliche PIN (min. 4 Zeichen) *</label>
               <input id="reg-pin" type="password" inputmode="numeric" required minlength="4" placeholder="Merke dir diese PIN für den Abend" />
             </div>
-            <p class="tiny muted" style="margin:0;">Mit Name & PIN kannst du dich am Tasting-Abend jederzeit wieder anmelden.</p>
             <button type="submit" class="btn btn-primary btn-full">Beitreten & Biere anmelden</button>
           </form>
         ` : `
@@ -509,10 +785,11 @@ function renderAuthScreen() {
         `}
       </div>
 
-      <div class="card" style="padding: 14px 16px;">
+      <div class="card" style="padding: 13px 16px;">
         <div class="pills" style="justify-content:center;">
           <span class="pill">👥 ${store.state.participants.length} Teilnehmer</span>
           <span class="pill">🍺 ${store.state.beers.length} Biere angemeldet</span>
+          ${ev.hideOtherBeersBeforeDraw ? `<span class="pill pill-terracotta">🙈 Geheim-Modus</span>` : ""}
         </div>
       </div>
     </main>
@@ -538,19 +815,23 @@ function renderHeader() {
   }
 
   return `
-    ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus (nur dieser Browser) – Firebase noch nicht in <code>firebase-config.js</code> eingetragen</div>` : ""}
+    ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus (nur dieser Browser)</div>` : ""}
     <header class="topbar">
       <div class="brand">
-        <div class="brand-icon">🍺</div>
+        <div class="brand-ring-mini">🍺</div>
         <div class="brand-text">
           <div class="brand-title">${esc(event.title)}</div>
           <div class="brand-sub"><span class="status-dot ${dotClass}"></span>${esc(statusText)}</div>
         </div>
       </div>
-      <div class="user-pill">
-        <span>${esc(me.name)}</span>
-        ${me.isAdmin ? `<span class="admin-badge">Admin</span>` : ""}
-        <button type="button" id="logout-btn" class="btn-ghost" title="Ausloggen" style="padding:2px 6px; min-height:24px;">↪</button>
+      <div class="topbar-actions">
+        <button type="button" id="back-to-hub-btn" class="icon-chip" title="Runde wechseln">🗂️</button>
+        <button type="button" id="replay-intro-btn" class="icon-chip" title="Intro abspielen">🎬</button>
+        <div class="user-pill">
+          <span>${esc(me.name)}</span>
+          ${me.isAdmin ? `<span class="admin-badge">Admin</span>` : ""}
+          <button type="button" id="logout-btn" class="btn-ghost" title="Ausloggen" style="padding:0 4px; min-height:22px;">↪</button>
+        </div>
       </div>
     </header>
   `;
@@ -562,7 +843,7 @@ function renderBottomNav() {
 
   if (event.status === "registration") {
     tabs.push({ id: "main", icon: "🍺", label: "Meine Biere" });
-    tabs.push({ id: "secondary", icon: "📋", label: "Alle Biere" });
+    tabs.push({ id: "secondary", icon: "👥", label: event.hideOtherBeersBeforeDraw ? "Teilnehmer" : "Alle Biere" });
   } else if (event.status === "live") {
     tabs.push({ id: "main", icon: "⭐", label: "Bewerten" });
     tabs.push({ id: "secondary", icon: "📜", label: "Verlauf" });
@@ -588,46 +869,69 @@ function renderBottomNav() {
 }
 
 // ---------------------------------------------------------------------------
-// Render: Registration Phase
+// Render: Beer Form with Photo Upload (used by Guests & Admin)
 // ---------------------------------------------------------------------------
 
-function renderBeerForm(beer = null, showOwnerSelect = false) {
+function renderBeerForm({ beer = null, showOwnerSelect = false, formId = "add-beer-form", isAdminForm = false } = {}) {
   const isEdit = Boolean(beer);
   const participants = store.state.participants;
+
+  const previewImg = isAdminForm
+    ? store.pendingAdminBeerImage
+    : (store.pendingBeerImage !== undefined ? store.pendingBeerImage : (beer?.imageData || ""));
+
   return `
-    <form id="${isEdit ? "edit-beer-form" : "add-beer-form"}" data-beer-id="${beer ? esc(beer.id) : ""}" class="form-stack">
+    <form id="${formId}" data-beer-id="${beer ? esc(beer.id) : ""}" data-is-admin-form="${isAdminForm ? "1" : "0"}" class="form-stack">
       ${showOwnerSelect ? `
         <div class="field">
-          <label for="beer-owner">Mitgebracht von</label>
-          <select id="beer-owner">
+          <label for="${formId}-owner">Mitgebracht von</label>
+          <select id="${formId}-owner">
             ${participants.map((p) => `
               <option value="${esc(p.id)}" ${(beer ? beer.ownerId : store.state.me.id) === p.id ? "selected" : ""}>${esc(p.name)}</option>
             `).join("")}
           </select>
         </div>
       ` : ""}
+
       <div class="field">
-        <label for="beer-name">Biername *</label>
-        <input id="beer-name" type="text" required value="${esc(beer?.name || "")}" placeholder="z. B. Augustiner Edelstoff" />
+        <label>Bier-Foto (optional)</label>
+        <div class="photo-upload-box">
+          ${previewImg
+            ? `<img src="${previewImg}" alt="Vorschau" class="photo-preview" data-lightbox-src="${previewImg}" data-lightbox-cap="Vorschau" />`
+            : `<div class="photo-placeholder">📷</div>`}
+          <div style="flex:1; display:flex; flex-direction:column; gap:6px;">
+            <label class="btn btn-secondary btn-sm" style="width:fit-content; margin:0;">
+              ${previewImg ? "🔄 Foto ändern" : "📷 Foto wählen / knipsen"}
+              <input type="file" accept="image/*" class="beer-photo-input" data-admin-photo="${isAdminForm ? "1" : "0"}" style="display:none;" />
+            </label>
+            <div class="tiny muted">Wird automatisch fürs Handy optimiert.</div>
+            ${previewImg ? `<button type="button" class="btn btn-ghost btn-sm remove-photo-btn" data-admin-photo="${isAdminForm ? "1" : "0"}" style="width:fit-content; padding:2px 6px; color:var(--red);">✕ Foto entfernen</button>` : ""}
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="${formId}-name">Biername *</label>
+        <input id="${formId}-name" type="text" required value="${esc(beer?.name || "")}" placeholder="z. B. Augustiner Edelstoff" />
       </div>
       <div class="form-row">
         <div class="field">
-          <label for="beer-brewery">Brauerei</label>
-          <input id="beer-brewery" type="text" value="${esc(beer?.brewery || "")}" placeholder="z. B. Augustiner-Bräu" />
+          <label for="${formId}-brewery">Brauerei</label>
+          <input id="${formId}-brewery" type="text" value="${esc(beer?.brewery || "")}" placeholder="z. B. Augustiner-Bräu" />
         </div>
         <div class="field">
-          <label for="beer-style">Bierstil</label>
-          <input id="beer-style" type="text" value="${esc(beer?.style || "")}" placeholder="z. B. Helles, IPA, Pils" />
+          <label for="${formId}-style">Bierstil</label>
+          <input id="${formId}-style" type="text" value="${esc(beer?.style || "")}" placeholder="z. B. Helles, IPA, Pils" />
         </div>
       </div>
       <div class="form-row">
         <div class="field">
-          <label for="beer-abv">Alkoholgehalt (%)</label>
-          <input id="beer-abv" type="text" value="${esc(beer?.abv || "")}" placeholder="z. B. 5,6 %" />
+          <label for="${formId}-abv">Alkoholgehalt (%)</label>
+          <input id="${formId}-abv" type="text" value="${esc(beer?.abv || "")}" placeholder="z. B. 5,6 %" />
         </div>
         <div class="field">
-          <label for="beer-notes">Kurzinfo / Fun Fact</label>
-          <input id="beer-notes" type="text" value="${esc(beer?.notes || "")}" placeholder="z. B. Aus dem Urlaub mitgebracht" />
+          <label for="${formId}-notes">Kurzinfo / Fun Fact</label>
+          <input id="${formId}-notes" type="text" value="${esc(beer?.notes || "")}" placeholder="z. B. Aus dem Urlaub mitgebracht" />
         </div>
       </div>
       <div class="btn-row">
@@ -639,6 +943,10 @@ function renderBeerForm(beer = null, showOwnerSelect = false) {
     </form>
   `;
 }
+
+// ---------------------------------------------------------------------------
+// Render: Registration Phase
+// ---------------------------------------------------------------------------
 
 function renderRegistrationMain() {
   const { me, beers, event, drawSummary } = store.state;
@@ -652,9 +960,14 @@ function renderRegistrationMain() {
       <div class="section-label">Willkommen, ${esc(me.name)}!</div>
       <h2 class="card-title" style="margin-bottom:6px;">Melde deine Biere an</h2>
       <p class="small muted" style="margin:0;">
-        Trage alle Biere ein, die du zum Tasting mitbringst. Sobald alle bereit sind, startet der Admin das Tasting und lost die Biere rundenweise zufällig aus.
+        Trage alle Biere (gerne mit Foto!) ein, die du mitbringst. Sobald alle bereit sind, lost der Admin rundenweise zufällig aus.
       </p>
-      ${event.description ? `<div class="notice" style="margin-top:12px;">📅 ${esc(event.description)}</div>` : ""}
+      ${event.description ? `<div class="notice" style="margin-top:10px;">📅 ${esc(event.description)}</div>` : ""}
+      ${event.hideOtherBeersBeforeDraw ? `
+        <div class="notice notice-amber" style="margin-top:10px;">
+          🙈 <strong>Geheim-Modus aktiv:</strong> Deine Biere bleiben für die anderen Teilnehmer verborgen, bis sie ausgelost werden!
+        </div>
+      ` : ""}
       <div class="pills" style="margin-top:12px;">
         <span class="pill pill-amber">🍺 Deine Biere: ${myBeers.length}</span>
         <span class="pill">Gesamt: ${drawSummary.totalBeers} Biere</span>
@@ -666,7 +979,12 @@ function renderRegistrationMain() {
       <div class="card-header">
         <h3 class="card-title">${editingBeer ? "Bier bearbeiten" : "Neues Bier eintragen"}</h3>
       </div>
-      ${renderBeerForm(editingBeer, false)}
+      ${renderBeerForm({
+        beer: editingBeer,
+        showOwnerSelect: false,
+        formId: editingBeer ? "edit-beer-form" : "add-beer-form",
+        isAdminForm: false,
+      })}
     </div>
 
     <div class="card">
@@ -682,6 +1000,7 @@ function renderRegistrationMain() {
         <div class="list">
           ${myBeers.map((b) => `
             <div class="list-item">
+              ${b.imageData ? `<img src="${b.imageData}" alt="${esc(b.name)}" class="beer-thumb" data-lightbox-src="${b.imageData}" data-lightbox-cap="${esc(b.name)}" />` : ""}
               <div class="item-main">
                 <div class="item-title">${esc(b.name)}</div>
                 <div class="item-meta">
@@ -703,6 +1022,14 @@ function renderRegistrationMain() {
 
 function renderAllBeersAndParticipants() {
   const { participants, beers, me, event } = store.state;
+
+  // Respect Geheim-Modus for non-admins (and even show clearly what guests see!)
+  const hideOthers = Boolean(event.hideOtherBeersBeforeDraw) && event.status !== "finished";
+  const visibleBeers = hideOthers
+    ? beers.filter((b) => b.ownerId === me.id || b.drawOrder != null)
+    : beers;
+  const hiddenCount = beers.length - visibleBeers.length;
+
   return `
     <div class="card">
       <div class="card-header">
@@ -719,17 +1046,27 @@ function renderAllBeersAndParticipants() {
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Alle angemeldeten Biere (${beers.length})</h3>
+        <h3 class="card-title">${hideOthers ? "Sichtbare Biere" : `Alle Biere (${beers.length})`}</h3>
+        ${hideOthers ? `<span class="pill pill-terracotta">🙈 Geheim-Modus</span>` : ""}
       </div>
-      ${beers.length === 0 ? `
+
+      ${hideOthers && hiddenCount > 0 ? `
+        <div class="notice notice-amber" style="margin-bottom:12px;">
+          🔒 <strong>${hiddenCount} ${hiddenCount === 1 ? "Bier" : "Biere"} der anderen Teilnehmer</strong> ${hiddenCount === 1 ? "bleibt" : "bleiben"} geheim, bis ${hiddenCount === 1 ? "es" : "sie"} im Tasting ausgelost ${hiddenCount === 1 ? "wird" : "werden"}!
+          ${me.isAdmin ? `<div class="tiny muted" style="margin-top:4px;">Als Admin siehst du trotzdem alle Biere im Tab <strong>Admin → Gäste & Biere</strong>.</div>` : ""}
+        </div>
+      ` : ""}
+
+      ${visibleBeers.length === 0 ? `
         <div class="empty-state">
-          <div class="emoji">🍺</div>
-          <div>Noch keine Biere eingetragen.</div>
+          <div class="emoji">${hideOthers ? "🙈" : "🍺"}</div>
+          <div>${hideOthers ? "Noch keine eigenen oder ausgelosten Biere sichtbar." : "Noch keine Biere eingetragen."}</div>
         </div>
       ` : `
         <div class="list">
-          ${beers.map((b) => `
+          ${visibleBeers.map((b) => `
             <div class="list-item">
+              ${b.imageData ? `<img src="${b.imageData}" alt="${esc(b.name)}" class="beer-thumb" data-lightbox-src="${b.imageData}" data-lightbox-cap="${esc(b.name)} (von ${esc(b.ownerName)})" />` : ""}
               <div class="item-main">
                 <div class="item-title">${esc(b.name)}</div>
                 <div class="item-meta">
@@ -739,11 +1076,6 @@ function renderAllBeersAndParticipants() {
                 ${b.notes ? `<div class="tiny muted" style="margin-top:4px;">„${esc(b.notes)}“</div>` : ""}
                 ${b.drawOrder ? `<div style="margin-top:6px;"><span class="pill pill-green">Runde ${b.roundNumber} · Bier #${b.drawOrder}</span></div>` : ""}
               </div>
-              ${(me.isAdmin && event.status !== "finished") ? `
-                <div class="item-actions">
-                  <button type="button" class="btn btn-danger btn-sm" data-delete-beer="${esc(b.id)}">🗑️</button>
-                </div>
-              ` : ""}
             </div>
           `).join("")}
         </div>
@@ -760,8 +1092,8 @@ function renderAdminQuickBar() {
   const { drawSummary, activeBeer } = store.state;
   const remaining = drawSummary.remainingCount;
   return `
-    <div class="card" style="border-color: rgba(245, 158, 11, 0.4); padding: 14px 16px;">
-      <div class="section-label">Admin-Steuerung</div>
+    <div class="card card-terracotta" style="padding: 14px 16px;">
+      <div class="section-label">Admin-Schnellsteuerung</div>
       <div class="btn-row">
         ${remaining > 0 ? `
           <button type="button" id="quick-draw-btn" class="btn btn-primary" style="flex:1;">
@@ -774,11 +1106,11 @@ function renderAdminQuickBar() {
         `}
       </div>
       ${activeBeer ? `
-        <div class="tiny muted" style="margin-top:8px;">
-          Aktuell: ${activeBeer.voterCount} von ${activeBeer.eligibleVoterCount} Bewertungen eingegangen.
+        <div class="tiny" style="margin-top:8px; color:#FFF3D4; font-weight:700;">
+          Aktuell: ${activeBeer.voterCount} von ${activeBeer.eligibleVoterCount} Stimmen ·
           ${drawSummary.remainingInCurrentRound > 0
             ? `Noch ${drawSummary.remainingInCurrentRound} in Runde ${drawSummary.currentRound}.`
-            : remaining > 0 ? `Runde ${drawSummary.currentRound} komplett – nächster Zug startet Runde ${drawSummary.currentRound + 1}!` : "Alle Runden abgeschlossen."}
+            : remaining > 0 ? `Nächster Zug startet Runde ${drawSummary.currentRound + 1}!` : "Alle Runden durch!"}
         </div>
       ` : ""}
     </div>
@@ -844,10 +1176,16 @@ function renderLiveMain() {
 
     <div class="card card-highlight hero-beer">
       <div class="pills">
-        <span class="pill pill-amber">Runde ${targetBeer.roundNumber}</span>
-        <span class="pill">Bier #${targetBeer.drawOrder} von ${drawSummary.totalBeers}</span>
+        <span class="pill pill-terracotta">Runde ${targetBeer.roundNumber}</span>
+        <span class="pill pill-amber">Bier #${targetBeer.drawOrder} von ${drawSummary.totalBeers}</span>
         ${alreadySaved ? `<span class="pill pill-green">✓ Bewertet</span>` : ""}
       </div>
+
+      ${targetBeer.imageData ? `
+        <img src="${targetBeer.imageData}" alt="${esc(targetBeer.name)}" class="hero-beer-photo"
+          data-lightbox-src="${targetBeer.imageData}"
+          data-lightbox-cap="${esc(targetBeer.name)} · von ${esc(targetBeer.ownerName)}" />
+      ` : ""}
 
       <h1 class="hero-beer-name">${esc(targetBeer.name)}</h1>
 
@@ -934,7 +1272,7 @@ function renderLiveHistory() {
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">Bisher ausgelost (${drawn.length} / ${drawSummary.totalBeers})</h3>
-        <span class="pill">${drawSummary.remainingCount} noch im Topf</span>
+        <span class="pill pill-amber">${drawSummary.remainingCount} noch im Topf</span>
       </div>
 
       ${drawn.length === 0 ? `
@@ -950,9 +1288,10 @@ function renderLiveHistory() {
             const canVote = event.allowSelfRating || !isOwn;
             return `
               <div class="list-item ${isCurrent ? "active-item" : ""}">
+                ${b.imageData ? `<img src="${b.imageData}" alt="${esc(b.name)}" class="beer-thumb" data-lightbox-src="${b.imageData}" data-lightbox-cap="${esc(b.name)}" />` : ""}
                 <div class="item-main">
                   <div class="pills" style="margin-bottom:5px;">
-                    <span class="pill pill-amber">Runde ${b.roundNumber} · #${b.drawOrder}</span>
+                    <span class="pill pill-terracotta">Runde ${b.roundNumber} · #${b.drawOrder}</span>
                     ${isCurrent ? `<span class="pill pill-green">Aktuell</span>` : ""}
                     ${b.userVoted ? `<span class="pill pill-green">✓ Bewertet</span>` : (canVote ? `<span class="pill">Offen</span>` : `<span class="pill">Dein Bier</span>`)}
                   </div>
@@ -986,6 +1325,7 @@ function renderPodiumSlot(place, medal, beer) {
       <div class="podium-card ${beer ? `place-${place} revealed` : "mystery"}">
         <div class="podium-medal">${medal}</div>
         ${beer ? `
+          ${beer.imageData ? `<img src="${beer.imageData}" alt="${esc(beer.name)}" class="podium-photo" data-lightbox-src="${beer.imageData}" data-lightbox-cap="${place}. Platz: ${esc(beer.name)}" />` : ""}
           <div class="podium-beer">${esc(beer.name)}</div>
           <div class="podium-owner">von ${esc(beer.ownerName)}</div>
           <div class="podium-score">${beer.averageScore.toFixed(2)} ★</div>
@@ -1008,18 +1348,18 @@ function renderFinishedMain() {
   const vp = results.visiblePodium;
 
   const adminRevealCard = me.isAdmin ? `
-    <div class="card" style="border-color: rgba(251, 191, 36, 0.5);">
+    <div class="card card-terracotta">
       <div class="section-label">Admin · Siegerehrung steuern</div>
-      <p class="small muted" style="margin: 0 0 10px;">
+      <p class="small" style="margin: 0 0 10px; color:#FFF3D4;">
         Enthülle die Top 3 Schritt für Schritt – alle Handys aktualisieren sich live!
       </p>
       <div class="btn-row">
         ${stage < 1 && vp.podiumCount >= 3 ? `<button type="button" class="btn btn-primary" data-reveal-stage="1" style="flex:1;">🥉 Platz 3 enthüllen</button>` : ""}
         ${stage < 2 && vp.podiumCount >= 2 && (stage >= 1 || vp.podiumCount < 3) ? `<button type="button" class="btn btn-primary" data-reveal-stage="2" style="flex:1;">🥈 Platz 2 enthüllen</button>` : ""}
         ${stage < 3 && vp.podiumCount >= 1 && (stage >= 2 || vp.podiumCount < 2) ? `<button type="button" class="btn btn-primary" data-reveal-stage="3" style="flex:1;">🥇 Platz 1 enthüllen!</button>` : ""}
-        ${stage === 3 ? `<button type="button" class="btn btn-primary" data-reveal-stage="4" style="flex:1;">📊 Komplette Rangliste & Details zeigen</button>` : ""}
+        ${stage === 3 ? `<button type="button" class="btn btn-primary" data-reveal-stage="4" style="flex:1;">📊 Komplette Rangliste & Details</button>` : ""}
         ${stage < 4 ? `<button type="button" class="btn btn-secondary btn-sm" data-reveal-stage="4">Alles sofort zeigen</button>` : ""}
-        ${stage > 0 ? `<button type="button" class="btn btn-ghost btn-sm" data-reveal-stage="0">Zurücksetzen</button>` : ""}
+        ${stage > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-reveal-stage="0">Zurücksetzen</button>` : ""}
       </div>
     </div>
   ` : "";
@@ -1087,7 +1427,7 @@ function renderFinishedMain() {
             ${results.categoryWinners.map((cw) => `
               <div class="list-item">
                 <div class="item-main">
-                  <div class="tiny" style="color:var(--amber-bright); font-weight:700;">${esc(cw.criterionName)}</div>
+                  <div class="tiny" style="color:var(--terracotta); font-weight:800;">${esc(cw.criterionName)}</div>
                   <div class="item-title">${esc(cw.beerName)}</div>
                   <div class="tiny muted">von ${esc(cw.ownerName)}</div>
                 </div>
@@ -1101,7 +1441,7 @@ function renderFinishedMain() {
       <div class="card">
         <div class="card-header">
           <h3 class="card-title">Komplette Rangliste</h3>
-          <span class="pill">${results.leaderboard.length} Biere</span>
+          <span class="pill pill-amber">${results.leaderboard.length} Biere</span>
         </div>
         <div class="list">
           ${results.leaderboard.map((b) => `
@@ -1109,6 +1449,7 @@ function renderFinishedMain() {
               <div style="display:flex; justify-content:space-between; align-items:flex-start; width:100%; gap:10px;">
                 <div style="display:flex; gap:10px; align-items:flex-start; min-width:0;">
                   <span class="rank-badge ${b.rank && b.rank <= 3 ? `rank-${b.rank}` : ""}">${b.rank ?? "–"}</span>
+                  ${b.imageData ? `<img src="${b.imageData}" alt="${esc(b.name)}" class="beer-thumb" data-lightbox-src="${b.imageData}" data-lightbox-cap="${esc(b.name)}" />` : ""}
                   <div class="item-main">
                     <div class="item-title">${esc(b.name)}</div>
                     <div class="item-meta">
@@ -1150,28 +1491,39 @@ function renderFinishedMain() {
 }
 
 // ---------------------------------------------------------------------------
-// Render: Admin Dashboard
+// Render: Improved Admin Command Center (4 Focused Sub-Tabs!)
 // ---------------------------------------------------------------------------
 
-function renderAdminTab() {
-  const { event, participants, criteria, beers, drawSummary, activeBeer } = store.state;
+function renderAdminControlSubTab() {
+  const { event, participants, beers, drawSummary, activeBeer } = store.state;
   const inviteUrl = getInviteUrl();
-  const editingCrit = store.editingCriterionId
-    ? criteria.find((c) => c.id === store.editingCriterionId)
-    : null;
+  const drawnBeers = beers.filter((b) => b.drawOrder != null);
 
   return `
     <div class="card card-highlight">
-      <div class="section-label">Tasting-Steuerung</div>
-      <div class="pills" style="margin-bottom:12px;">
-        <span class="pill pill-amber">Status: ${event.status === "registration" ? "Anmeldung" : event.status === "live" ? "Live" : "Beendet"}</span>
-        <span class="pill">🍺 ${drawSummary.drawnCount} / ${drawSummary.totalBeers} ausgelost</span>
-        <span class="pill">Runde ${drawSummary.currentRound}</span>
+      <div class="section-label">Live-Überblick</div>
+      <div class="kpi-grid">
+        <div class="kpi-tile">
+          <div class="kpi-num">${participants.length}</div>
+          <div class="kpi-label">Gäste</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-num">${drawSummary.totalBeers}</div>
+          <div class="kpi-label">Biere</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-num">${drawSummary.drawnCount}/${drawSummary.totalBeers}</div>
+          <div class="kpi-label">Ausgelost</div>
+        </div>
+        <div class="kpi-tile">
+          <div class="kpi-num">${drawSummary.currentRound}</div>
+          <div class="kpi-label">Runde</div>
+        </div>
       </div>
 
       ${drawSummary.unequalBeerCounts && event.status === "registration" ? `
         <div class="notice notice-amber" style="margin-bottom:12px;">
-          ℹ️ Hinweis: Einige Teilnehmer haben unterschiedlich viele Biere eingetragen. Die Auslosung bleibt trotzdem rundenweise fair – sobald alle Biere einer Person verkostet sind, machen die übrigen weiter.
+          ℹ️ Hinweis: Einige Teilnehmer haben unterschiedlich viele Biere eingetragen. Die Auslosung bleibt trotzdem rundenweise fair.
         </div>
       ` : ""}
 
@@ -1192,7 +1544,7 @@ function renderAdminTab() {
             🏆 Siegerehrung starten
           </button>
           <button type="button" id="admin-reopen-reg-btn" class="btn btn-secondary">
-            ↩ Anmeldung wieder öffnen
+            ↩ Anmeldung öffnen
           </button>
         ` : ""}
 
@@ -1200,14 +1552,14 @@ function renderAdminTab() {
           <button type="button" id="admin-back-live-btn" class="btn btn-secondary" style="flex:1;">
             ↩ Zurück zum Live-Tasting
           </button>
-          <button type="button" id="export-csv-btn" class="btn btn-secondary">📥 CSV-Export</button>
+          <button type="button" id="export-csv-btn" class="btn btn-primary">📥 CSV</button>
           <button type="button" id="export-json-btn" class="btn btn-secondary">📥 JSON</button>
         ` : ""}
       </div>
 
       ${event.status === "live" && activeBeer ? `
         <div class="divider"></div>
-        <div class="small" style="font-weight:700; margin-bottom:6px;">
+        <div class="small" style="font-weight:800; margin-bottom:6px;">
           Stimmen für „${esc(activeBeer.name)}“ (${activeBeer.voterCount}/${activeBeer.eligibleVoterCount}):
         </div>
         <div class="pills">
@@ -1218,30 +1570,82 @@ function renderAdminTab() {
           `).join("")}
         </div>
       ` : ""}
+
+      ${event.status === "live" && drawnBeers.length > 1 ? `
+        <div class="divider"></div>
+        <div class="field">
+          <label for="admin-switch-active-beer">Aktives Bier wechseln (z. B. für Nachzügler)</label>
+          <select id="admin-switch-active-beer">
+            ${drawnBeers.map((b) => `
+              <option value="${esc(b.id)}" ${activeBeer?.id === b.id ? "selected" : ""}>
+                #${b.drawOrder} (Runde ${b.roundNumber}): ${esc(b.name)} – ${esc(b.ownerName)}
+              </option>
+            `).join("")}
+          </select>
+        </div>
+      ` : ""}
     </div>
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Einladungslink & QR-Code</h3>
+        <h3 class="card-title">Gäste in diese Runde einladen</h3>
         <button type="button" id="regen-code-btn" class="btn btn-ghost btn-sm">Neuer Code</button>
       </div>
       <div class="invite-box">
         <div class="qr-frame" id="qr-container" aria-label="QR-Code zum Beitreten"></div>
         <div class="code-badge">${esc(event.inviteCode)}</div>
-        <input type="text" readonly value="${esc(inviteUrl)}" id="invite-url-input" style="text-align:center; font-size:0.84rem;" />
-        <button type="button" id="copy-invite-btn" class="btn btn-primary btn-full">📋 Einladungslink kopieren</button>
+        <input type="text" readonly value="${esc(inviteUrl)}" id="invite-url-input" style="text-align:center; font-size:0.82rem;" />
+        <div class="btn-row" style="width:100%;">
+          <button type="button" id="copy-invite-btn" class="btn btn-primary" style="flex:1;">📋 Link kopieren</button>
+          ${navigator.share ? `<button type="button" id="share-invite-btn" class="btn btn-terracotta">📤 Teilen</button>` : ""}
+        </div>
       </div>
+    </div>
+  `;
+}
+
+function renderAdminRulesSubTab() {
+  const { event, criteria } = store.state;
+  const editingCrit = store.editingCriterionId
+    ? criteria.find((c) => c.id === store.editingCriterionId)
+    : null;
+
+  return `
+    <div class="card card-highlight">
+      <div class="card-header">
+        <h3 class="card-title">Sichtbarkeit & Regeln</h3>
+      </div>
+      <form id="event-settings-form" class="form-stack">
+        <div class="field">
+          <label for="ev-title">Titel der Runde</label>
+          <input id="ev-title" type="text" required value="${esc(event.title)}" />
+        </div>
+        <div class="field">
+          <label for="ev-desc">Beschreibung / Treffpunkt</label>
+          <textarea id="ev-desc">${esc(event.description)}</textarea>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="ev-hide-others" type="checkbox" ${event.hideOtherBeersBeforeDraw ? "checked" : ""} />
+          <span class="small">
+            <strong>🙈 Geheim-Modus:</strong> Teilnehmer sehen vor der Auslosung <strong>nicht</strong> die Biere der anderen (nur ihre eigenen + die Anzahl pro Person).
+          </span>
+        </label>
+
+        <label class="checkbox-row">
+          <input id="ev-self-rate" type="checkbox" ${event.allowSelfRating ? "checked" : ""} />
+          <span class="small">Teilnehmer dürfen ihr eigenes Bier mitbewerten</span>
+        </label>
+
+        <button type="submit" class="btn btn-primary btn-full">💾 Einstellungen speichern</button>
+      </form>
     </div>
 
     <div class="card">
       <div class="card-header">
         <h3 class="card-title">Bewertungsfaktoren (1–5 ★)</h3>
-        <span class="pill">${criteria.length} Faktoren</span>
+        <span class="pill pill-amber">${criteria.length} Faktoren</span>
       </div>
-      <p class="small muted" style="margin: 0 0 12px;">
-        Du kannst die Faktoren jederzeit anpassen, umbenennen, gewichten oder neue hinzufügen.
-      </p>
-
       <div class="list" style="margin-bottom:14px;">
         ${criteria.map((c, idx) => `
           <div class="list-item">
@@ -1290,19 +1694,15 @@ function renderAdminTab() {
         </div>
       </form>
     </div>
+  `;
+}
 
-    ${event.status !== "finished" ? `
-      <div class="card">
-        <div class="card-header">
-          <h3 class="card-title">Bier für Teilnehmer nachtragen</h3>
-        </div>
-        ${renderBeerForm(null, true)}
-      </div>
-    ` : ""}
-
+function renderAdminPeopleSubTab() {
+  const { event, participants, beers } = store.state;
+  return `
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Teilnehmer verwalten (${participants.length})</h3>
+        <h3 class="card-title">Teilnehmer (${participants.length})</h3>
       </div>
       <div class="list">
         ${participants.map((p) => `
@@ -1322,32 +1722,147 @@ function renderAdminTab() {
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">Tasting-Einstellungen</h3>
+        <h3 class="card-title">Alle Biere (Admin-Ansicht, ${beers.length})</h3>
       </div>
-      <form id="event-settings-form" class="form-stack">
-        <div class="field">
-          <label for="ev-title">Titel</label>
-          <input id="ev-title" type="text" required value="${esc(event.title)}" />
+      ${beers.length === 0 ? `
+        <div class="empty-state"><div class="emoji">🍺</div><div>Noch keine Biere eingetragen.</div></div>
+      ` : `
+        <div class="list">
+          ${beers.map((b) => `
+            <div class="list-item">
+              ${b.imageData ? `<img src="${b.imageData}" alt="${esc(b.name)}" class="beer-thumb" data-lightbox-src="${b.imageData}" data-lightbox-cap="${esc(b.name)} (von ${esc(b.ownerName)})" />` : ""}
+              <div class="item-main">
+                <div class="item-title">${esc(b.name)}</div>
+                <div class="item-meta">
+                  von <strong>${esc(b.ownerName)}</strong>
+                  ${[b.brewery, b.style, b.abv].filter(Boolean).length ? " · " + [b.brewery, b.style, b.abv].filter(Boolean).map(esc).join(" · ") : ""}
+                </div>
+                <div class="pills" style="margin-top:5px;">
+                  ${b.drawOrder ? `<span class="pill pill-green">Runde ${b.roundNumber} · #${b.drawOrder}</span>` : (event.hideOtherBeersBeforeDraw ? `<span class="pill pill-terracotta">🙈 Vor anderen verborgen</span>` : `<span class="pill">Noch im Topf</span>`)}
+                </div>
+              </div>
+              ${event.status !== "finished" ? `
+                <div class="item-actions">
+                  <button type="button" class="btn btn-danger btn-sm" data-delete-beer="${esc(b.id)}">🗑️</button>
+                </div>
+              ` : ""}
+            </div>
+          `).join("")}
         </div>
-        <div class="field">
-          <label for="ev-desc">Beschreibung / Info</label>
-          <textarea id="ev-desc">${esc(event.description)}</textarea>
-        </div>
-        <label class="checkbox-row">
-          <input id="ev-self-rate" type="checkbox" ${event.allowSelfRating ? "checked" : ""} />
-          <span class="small">Teilnehmer dürfen ihr eigenes Bier mitbewerten</span>
-        </label>
-        <button type="submit" class="btn btn-secondary btn-full">💾 Einstellungen speichern</button>
-      </form>
-
-      <div class="divider"></div>
-      <button type="button" id="admin-reset-btn" class="btn btn-danger btn-full">
-        🔄 Testlauf zurücksetzen (Auslosung & Stimmen löschen)
-      </button>
-      <p class="tiny muted" style="margin:6px 0 0;">
-        Behält alle Teilnehmer, Biere und Bewertungsfaktoren – löscht nur Auslosungsreihenfolge & abgegebene Sterne.
-      </p>
+      `}
     </div>
+
+    ${event.status !== "finished" ? `
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Bier für Teilnehmer nachtragen</h3>
+        </div>
+        ${renderBeerForm({
+          beer: null,
+          showOwnerSelect: true,
+          formId: "admin-add-beer-form",
+          isAdminForm: true,
+        })}
+      </div>
+    ` : ""}
+  `;
+}
+
+function renderAdminRoundsSubTab() {
+  const { me } = store.state;
+  const sessions = loadSessionsMap();
+  const allTastings = store.tastingsList || [];
+
+  return `
+    <div class="card card-highlight">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Alle Tasting-Runden (${allTastings.length})</h3>
+          <div class="tiny muted">Wechsle zwischen Runden oder starte eine neue unabhängige Runde</div>
+        </div>
+      </div>
+
+      <div class="list" style="margin-bottom:14px;">
+        ${allTastings.map((t) => {
+          const isCurrent = t.id === store.currentTastingId;
+          const badge = formatStatusBadge(t.status);
+          const sess = sessions[t.id];
+          return `
+            <div class="list-item ${isCurrent ? "active-item" : ""}">
+              <div class="item-main">
+                <div class="pills" style="margin-bottom:4px;">
+                  <span class="pill ${badge.cls}">${badge.label}</span>
+                  ${isCurrent ? `<span class="pill pill-amber">Aktiv geöffnet</span>` : ""}
+                  ${sess?.isAdmin ? `<span class="admin-badge">Admin</span>` : ""}
+                </div>
+                <div class="item-title">${esc(t.title)}</div>
+                <div class="tiny muted">Code: <strong>${esc(t.inviteCode)}</strong> · Host: ${esc(t.adminName || "Admin")}</div>
+              </div>
+              <div class="item-actions">
+                ${!isCurrent ? `<button type="button" class="btn btn-primary btn-sm" data-open-tasting="${esc(t.id)}">Wechseln</button>` : ""}
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+
+      <button type="button" id="toggle-new-round-btn" class="btn btn-terracotta btn-full">
+        ${store.showNewRoundModal ? "Formular schließen" : "➕ Neue unabhängige Tasting-Runde anlegen"}
+      </button>
+
+      ${store.showNewRoundModal ? `
+        <div class="divider"></div>
+        ${renderNewTastingForm({
+          id: "admin-create-round-form",
+          showCloneOption: true,
+          defaultAdminName: me.name,
+        })}
+      ` : ""}
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3 class="card-title">Wartung dieser Runde</h3>
+      </div>
+      <div class="form-stack">
+        <button type="button" id="admin-reset-btn" class="btn btn-secondary btn-full">
+          🔄 Testlauf zurücksetzen (Auslosung & Stimmen löschen)
+        </button>
+        <p class="tiny muted" style="margin:-4px 0 4px;">
+          Behält alle Teilnehmer, Biere und Bewertungsfaktoren dieser Runde.
+        </p>
+        <button type="button" id="admin-delete-round-btn" class="btn btn-danger btn-full">
+          🗑️ Diese komplette Runde dauerhaft löschen
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderAdminTab() {
+  const subTabs = [
+    { id: "control", icon: "🎛️", label: "Steuerung" },
+    { id: "rules", icon: "⚙️", label: "Regeln" },
+    { id: "people", icon: "👥", label: "Gäste/Biere" },
+    { id: "rounds", icon: "🗂️", label: "Runden" },
+  ];
+
+  let content = "";
+  if (store.adminSubTab === "control") content = renderAdminControlSubTab();
+  else if (store.adminSubTab === "rules") content = renderAdminRulesSubTab();
+  else if (store.adminSubTab === "people") content = renderAdminPeopleSubTab();
+  else content = renderAdminRoundsSubTab();
+
+  return `
+    <div class="admin-subnav">
+      ${subTabs.map((st) => `
+        <button type="button" class="${store.adminSubTab === st.id ? "active" : ""}" data-admin-sub="${st.id}">
+          <span class="sub-icon">${st.icon}</span>
+          <span>${st.label}</span>
+        </button>
+      `).join("")}
+    </div>
+    ${content}
   `;
 }
 
@@ -1372,15 +1887,15 @@ function render() {
     return;
   }
 
-  if (!store.state) return;
-
-  if (!store.state.initialized) {
+  // No tasting opened -> show Multi-Tasting Hub!
+  if (!store.currentTastingId || !store.state) {
     root.className = "app-shell no-nav";
-    root.innerHTML = renderSetupScreen();
+    root.innerHTML = renderHubScreen();
     bindEvents();
     return;
   }
 
+  // Tasting opened, but user not logged into this tasting yet
   if (!store.state.me) {
     root.className = "app-shell no-nav";
     root.innerHTML = renderAuthScreen();
@@ -1418,7 +1933,7 @@ function render() {
     ${renderBottomNav()}
   `;
 
-  if (store.activeTab === "admin") {
+  if (store.activeTab === "admin" && store.adminSubTab === "control") {
     const qrBox = document.getElementById("qr-container");
     if (qrBox) renderQrInto(qrBox, getInviteUrl());
   }
@@ -1434,25 +1949,86 @@ function bindEvents() {
   const b = store.backend;
   const me = store.state?.me;
 
-  // Setup
-  document.getElementById("setup-form")?.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    try {
-      const res = await b.setupEvent({
-        title: document.getElementById("setup-title").value,
-        description: document.getElementById("setup-desc").value,
-        adminName: document.getElementById("setup-admin-name").value,
-        adminPin: document.getElementById("setup-admin-pin").value,
-        allowSelfRating: document.getElementById("setup-self-rate").checked,
-      });
-      localStorage.setItem(SESSION_KEY, res.userId);
-      store.activeTab = "admin";
-      toast("Biertasting eingerichtet! Teile jetzt den Einladungslink.", "success");
-      handleSnapshotUpdate(b.getRawSnapshot());
-    } catch (err) {
-      toast(err.message, "error");
-    }
+  // Replay intro
+  document.getElementById("replay-intro-btn")?.addEventListener("click", () => {
+    showIntroVideo({ force: true });
   });
+
+  // Back to Hub
+  document.getElementById("back-to-hub-btn")?.addEventListener("click", () => {
+    leaveToHub();
+  });
+
+  // Lightbox triggers on all beer photos
+  document.querySelectorAll("[data-lightbox-src]").forEach((el) => {
+    el.addEventListener("click", () => {
+      openLightbox(el.dataset.lightboxSrc, el.dataset.lightboxCap || "");
+    });
+  });
+
+  // Hub: Join by code
+  document.getElementById("hub-join-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const code = document.getElementById("hub-join-code").value.trim().toUpperCase();
+    const match = b.findTastingByInviteCode(code);
+    if (!match) {
+      toast(`Keine Runde mit dem Code „${code}“ gefunden.`, "error");
+      return;
+    }
+    store.authMode = "register";
+    await enterTasting(match.id, { joinCode: code });
+  });
+
+  // Hub: Toggle create form
+  document.getElementById("toggle-hub-create")?.addEventListener("click", () => {
+    store.hubCreateOpen = !store.hubCreateOpen;
+    render();
+  });
+
+  // Hub / Admin: Open any tasting
+  document.querySelectorAll("[data-open-tasting]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      await enterTasting(btn.dataset.openTasting);
+    });
+  });
+
+  // Create new tasting (from Hub OR from Admin Runden tab)
+  const bindCreateTastingForm = (formId, allowClone) => {
+    const form = document.getElementById(formId);
+    if (!form) return;
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const cloneChecked = allowClone && form.querySelector("#new-clone-criteria")?.checked;
+        const res = await b.createTasting({
+          title: form.querySelector("#new-title").value,
+          description: form.querySelector("#new-desc").value,
+          adminName: form.querySelector("#new-admin-name").value,
+          adminPin: form.querySelector("#new-admin-pin").value,
+          allowSelfRating: form.querySelector("#new-self-rate").checked,
+          hideOtherBeersBeforeDraw: form.querySelector("#new-hide-others").checked,
+          cloneCriteria: cloneChecked ? store.state?.criteria : null,
+        });
+        saveSessionForTasting(res.tastingId, {
+          userId: res.userId,
+          name: res.name,
+          isAdmin: true,
+          title: res.title,
+        });
+        store.hubCreateOpen = false;
+        store.showNewRoundModal = false;
+        toast(`Runde „${res.title}“ erstellt! 🍻`, "success");
+        await enterTasting(res.tastingId);
+        store.activeTab = "admin";
+        store.adminSubTab = "control";
+        render();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  };
+  bindCreateTastingForm("create-tasting-form", false);
+  bindCreateTastingForm("admin-create-round-form", true);
 
   // Auth toggle
   document.querySelectorAll("[data-auth-mode]").forEach((btn) => {
@@ -1462,7 +2038,7 @@ function bindEvents() {
     });
   });
 
-  // Register
+  // Register inside tasting
   document.getElementById("register-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1471,15 +2047,20 @@ function bindEvents() {
         name: document.getElementById("reg-name").value,
         pin: document.getElementById("reg-pin").value,
       });
-      localStorage.setItem(SESSION_KEY, res.userId);
+      saveSessionForTasting(store.currentTastingId, {
+        userId: res.userId,
+        name: res.name,
+        isAdmin: false,
+        title: store.state.event.title,
+      });
       toast(`Willkommen, ${res.name}!`, "success");
-      handleSnapshotUpdate(b.getRawSnapshot());
+      handleRoomSnapshot(b.getRawSnapshot());
     } catch (err) {
       toast(err.message, "error");
     }
   });
 
-  // Login
+  // Login inside tasting
   document.getElementById("login-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1487,24 +2068,29 @@ function bindEvents() {
         name: document.getElementById("login-name").value,
         pin: document.getElementById("login-pin").value,
       });
-      localStorage.setItem(SESSION_KEY, res.userId);
+      saveSessionForTasting(store.currentTastingId, {
+        userId: res.userId,
+        name: res.name,
+        isAdmin: res.isAdmin,
+        title: store.state.event.title,
+      });
       toast(`Schön, dass du wieder da bist, ${res.name}!`, "success");
-      handleSnapshotUpdate(b.getRawSnapshot());
+      handleRoomSnapshot(b.getRawSnapshot());
     } catch (err) {
       toast(err.message, "error");
     }
   });
 
-  // Logout
+  // Logout from current tasting
   document.getElementById("logout-btn")?.addEventListener("click", () => {
-    localStorage.removeItem(SESSION_KEY);
+    removeSessionForTasting(store.currentTastingId);
     store.draftVotes = {};
     store.dirtyBeerIds.clear();
     store.activeTab = "main";
-    handleSnapshotUpdate(b.getRawSnapshot());
+    handleRoomSnapshot(b.getRawSnapshot());
   });
 
-  // Bottom nav
+  // Bottom navigation
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       store.activeTab = btn.dataset.tab;
@@ -1513,27 +2099,99 @@ function bindEvents() {
     });
   });
 
-  // Add / Edit beer
-  const addBeerForm = document.getElementById("add-beer-form");
-  if (addBeerForm) {
-    addBeerForm.addEventListener("submit", async (e) => {
+  // Admin sub-tabs
+  document.querySelectorAll("[data-admin-sub]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      store.adminSubTab = btn.dataset.adminSub;
+      render();
+    });
+  });
+
+  // Beer Photo Upload & Remove (updates preview in-place so typed form text is never lost!)
+  const updatePhotoPreviewInPlace = (boxEl, dataUrl, isAdmin) => {
+    if (!boxEl) return;
+    const isAdminAttr = isAdmin ? "1" : "0";
+    boxEl.innerHTML = `
+      ${dataUrl
+        ? `<img src="${dataUrl}" alt="Vorschau" class="photo-preview" data-lightbox-src="${dataUrl}" data-lightbox-cap="Vorschau" />`
+        : `<div class="photo-placeholder">📷</div>`}
+      <div style="flex:1; display:flex; flex-direction:column; gap:6px;">
+        <label class="btn btn-secondary btn-sm" style="width:fit-content; margin:0;">
+          ${dataUrl ? "🔄 Foto ändern" : "📷 Foto wählen / knipsen"}
+          <input type="file" accept="image/*" class="beer-photo-input" data-admin-photo="${isAdminAttr}" style="display:none;" />
+        </label>
+        <div class="tiny muted">Wird automatisch fürs Handy optimiert.</div>
+        ${dataUrl ? `<button type="button" class="btn btn-ghost btn-sm remove-photo-btn" data-admin-photo="${isAdminAttr}" style="width:fit-content; padding:2px 6px; color:var(--red);">✕ Foto entfernen</button>` : ""}
+      </div>
+    `;
+    bindPhotoInputs(boxEl);
+    boxEl.querySelectorAll("[data-lightbox-src]").forEach((el) => {
+      el.addEventListener("click", () => openLightbox(el.dataset.lightboxSrc, el.dataset.lightboxCap || ""));
+    });
+  };
+
+  const bindPhotoInputs = (scope = document) => {
+    scope.querySelectorAll(".beer-photo-input").forEach((input) => {
+      input.addEventListener("change", async () => {
+        const file = input.files?.[0];
+        if (!file) return;
+        const isAdmin = input.dataset.adminPhoto === "1";
+        const boxEl = input.closest(".photo-upload-box");
+        try {
+          toast("Bild wird optimiert…", "info");
+          const { dataUrl, sizeKb } = await compressBeerImage(file);
+          if (isAdmin) store.pendingAdminBeerImage = dataUrl;
+          else store.pendingBeerImage = dataUrl;
+          toast(`Foto bereit (${sizeKb} KB) 📷`, "success");
+          updatePhotoPreviewInPlace(boxEl, dataUrl, isAdmin);
+        } catch (err) {
+          toast(err.message, "error");
+        }
+      });
+    });
+
+    scope.querySelectorAll(".remove-photo-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const isAdmin = btn.dataset.adminPhoto === "1";
+        const boxEl = btn.closest(".photo-upload-box");
+        if (isAdmin) store.pendingAdminBeerImage = "";
+        else store.pendingBeerImage = "";
+        updatePhotoPreviewInPlace(boxEl, "", isAdmin);
+      });
+    });
+  };
+  bindPhotoInputs(document);
+
+  // Add / Edit Beer forms
+  const bindAddBeer = (formId) => {
+    const form = document.getElementById(formId);
+    if (!form) return;
+    form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const ownerSel = addBeerForm.querySelector("#beer-owner");
+      const isAdminForm = form.dataset.isAdminForm === "1";
+      const ownerSel = form.querySelector(`#${formId}-owner`);
+      const imageData = isAdminForm ? store.pendingAdminBeerImage : (store.pendingBeerImage || "");
       try {
         await b.createBeer(me, {
-          name: addBeerForm.querySelector("#beer-name").value,
-          brewery: addBeerForm.querySelector("#beer-brewery").value,
-          style: addBeerForm.querySelector("#beer-style").value,
-          abv: addBeerForm.querySelector("#beer-abv").value,
-          notes: addBeerForm.querySelector("#beer-notes").value,
+          name: form.querySelector(`#${formId}-name`).value,
+          brewery: form.querySelector(`#${formId}-brewery`).value,
+          style: form.querySelector(`#${formId}-style`).value,
+          abv: form.querySelector(`#${formId}-abv`).value,
+          notes: form.querySelector(`#${formId}-notes`).value,
+          imageData,
           ownerId: ownerSel ? ownerSel.value : null,
         });
+        if (isAdminForm) store.pendingAdminBeerImage = "";
+        else store.pendingBeerImage = undefined;
         toast("Bier angemeldet! 🍺", "success");
+        render();
       } catch (err) {
         toast(err.message, "error");
       }
     });
-  }
+  };
+  bindAddBeer("add-beer-form");
+  bindAddBeer("admin-add-beer-form");
 
   const editBeerForm = document.getElementById("edit-beer-form");
   if (editBeerForm) {
@@ -1541,13 +2199,15 @@ function bindEvents() {
       e.preventDefault();
       try {
         await b.updateBeer(me, editBeerForm.dataset.beerId, {
-          name: editBeerForm.querySelector("#beer-name").value,
-          brewery: editBeerForm.querySelector("#beer-brewery").value,
-          style: editBeerForm.querySelector("#beer-style").value,
-          abv: editBeerForm.querySelector("#beer-abv").value,
-          notes: editBeerForm.querySelector("#beer-notes").value,
+          name: editBeerForm.querySelector("#edit-beer-form-name").value,
+          brewery: editBeerForm.querySelector("#edit-beer-form-brewery").value,
+          style: editBeerForm.querySelector("#edit-beer-form-style").value,
+          abv: editBeerForm.querySelector("#edit-beer-form-abv").value,
+          notes: editBeerForm.querySelector("#edit-beer-form-notes").value,
+          imageData: store.pendingBeerImage,
         });
         store.editingBeerId = null;
+        store.pendingBeerImage = undefined;
         toast("Bier aktualisiert!", "success");
         render();
       } catch (err) {
@@ -1558,12 +2218,14 @@ function bindEvents() {
 
   document.getElementById("cancel-edit-beer")?.addEventListener("click", () => {
     store.editingBeerId = null;
+    store.pendingBeerImage = undefined;
     render();
   });
 
   document.querySelectorAll("[data-edit-beer]").forEach((btn) => {
     btn.addEventListener("click", () => {
       store.editingBeerId = btn.dataset.editBeer;
+      store.pendingBeerImage = undefined;
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     });
@@ -1637,7 +2299,7 @@ function bindEvents() {
     render();
   });
 
-  // Admin: Start / Draw / Finish / Reveal
+  // Admin: Start / Draw / Switch Active / Finish / Reveal
   const handleDrawNext = async () => {
     try {
       await b.drawNextBeer(me);
@@ -1664,6 +2326,15 @@ function bindEvents() {
   document.getElementById("admin-draw-btn")?.addEventListener("click", handleDrawNext);
   document.getElementById("quick-finish-btn")?.addEventListener("click", handleFinish);
   document.getElementById("admin-finish-btn")?.addEventListener("click", handleFinish);
+
+  document.getElementById("admin-switch-active-beer")?.addEventListener("change", async (e) => {
+    try {
+      await b.setActiveBeer(me, e.target.value);
+      toast("Aktives Bier gewechselt.", "info");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
 
   document.getElementById("admin-start-btn")?.addEventListener("click", async () => {
     try {
@@ -1704,7 +2375,7 @@ function bindEvents() {
     });
   });
 
-  // Export CSV / JSON directly in browser
+  // Export CSV / JSON
   document.getElementById("export-csv-btn")?.addEventListener("click", () => {
     if (!store.state?.fullResults) return;
     const csv = buildCsvExport(store.state.fullResults, store.state.criteria);
@@ -1715,11 +2386,7 @@ function bindEvents() {
   document.getElementById("export-json-btn")?.addEventListener("click", () => {
     if (!store.state?.fullResults) return;
     const json = JSON.stringify(
-      {
-        event: store.state.event.title,
-        exportedAt: new Date().toISOString(),
-        results: store.state.fullResults,
-      },
+      { event: store.state.event.title, exportedAt: new Date().toISOString(), results: store.state.fullResults },
       null,
       2
     );
@@ -1727,7 +2394,7 @@ function bindEvents() {
     toast("JSON heruntergeladen!", "success");
   });
 
-  // Invite copy & regen
+  // Invite copy / share / regen
   document.getElementById("copy-invite-btn")?.addEventListener("click", async () => {
     const url = getInviteUrl();
     try {
@@ -1741,6 +2408,16 @@ function bindEvents() {
         toast("Einladungslink kopiert!", "success");
       }
     }
+  });
+
+  document.getElementById("share-invite-btn")?.addEventListener("click", async () => {
+    try {
+      await navigator.share({
+        title: `HopfenRunde – ${store.state.event.title}`,
+        text: `Tritt unserem Biertasting „${store.state.event.title}“ bei (Code: ${store.state.event.inviteCode}):`,
+        url: getInviteUrl(),
+      });
+    } catch (_) {}
   });
 
   document.getElementById("regen-code-btn")?.addEventListener("click", async () => {
@@ -1847,7 +2524,7 @@ function bindEvents() {
     });
   });
 
-  // Settings
+  // Event settings (includes Geheim-Modus!)
   document.getElementById("event-settings-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
@@ -1855,6 +2532,7 @@ function bindEvents() {
         title: document.getElementById("ev-title").value,
         description: document.getElementById("ev-desc").value,
         allowSelfRating: document.getElementById("ev-self-rate").checked,
+        hideOtherBeersBeforeDraw: document.getElementById("ev-hide-others").checked,
       });
       toast("Einstellungen gespeichert!", "success");
     } catch (err) {
@@ -1862,9 +2540,15 @@ function bindEvents() {
     }
   });
 
+  // Admin: Toggle new round modal
+  document.getElementById("toggle-new-round-btn")?.addEventListener("click", () => {
+    store.showNewRoundModal = !store.showNewRoundModal;
+    render();
+  });
+
   // Dry-run reset
   document.getElementById("admin-reset-btn")?.addEventListener("click", async () => {
-    if (!confirm("Wirklich alle Auslosungen & Bewertungen zurücksetzen? Teilnehmer, Biere und Faktoren bleiben erhalten.")) return;
+    if (!confirm("Wirklich alle Auslosungen & Bewertungen dieser Runde zurücksetzen?")) return;
     try {
       await b.resetTasting(me);
       store.draftVotes = {};
@@ -1877,23 +2561,72 @@ function bindEvents() {
       toast(err.message, "error");
     }
   });
+
+  // Delete entire round
+  document.getElementById("admin-delete-round-btn")?.addEventListener("click", async () => {
+    if (!confirm(`Die komplette Runde „${store.state.event.title}“ inklusive aller Biere und Stimmen unwiderruflich löschen?`)) return;
+    try {
+      const delId = store.currentTastingId;
+      await b.deleteTasting(me, delId);
+      removeSessionForTasting(delId);
+      toast("Runde gelöscht.", "info");
+      leaveToHub();
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
 
+async function routeInitialView() {
+  const tParam = getQueryParam("t");
+  const joinParam = getQueryParam("join").toUpperCase();
+
+  if (tParam) {
+    const exists = store.tastingsList.some((t) => t.id === tParam);
+    if (exists) {
+      if (joinParam) store.authMode = "register";
+      await enterTasting(tParam, { joinCode: joinParam || null });
+      return;
+    }
+  }
+
+  if (joinParam) {
+    const match = store.backend.findTastingByInviteCode(joinParam);
+    if (match) {
+      store.authMode = "register";
+      await enterTasting(match.id, { joinCode: joinParam });
+      return;
+    }
+  }
+
+  // Otherwise stay on the Multi-Tasting Hub!
+  // If zero tastings exist yet, open the "Neue Runde" form automatically so the user can start immediately.
+  if (store.tastingsList.length === 0) {
+    store.hubCreateOpen = true;
+  }
+  render();
+}
+
 async function startDemoMode() {
   store.needsFirebaseConfig = false;
   store.backend = new LocalDemoBackend();
-  store.backend.onChange(handleSnapshotUpdate);
+  store.backend.onTastingsChange((list) => {
+    store.tastingsList = list;
+    if (!store.currentTastingId || store.activeTab === "admin") render();
+  });
+  store.backend.onChange(handleRoomSnapshot);
   await store.backend.connect();
+  store.tastingsList = store.backend.getTastings();
+  await routeInitialView();
 }
 
 async function init() {
-  if (getQueryParam("join")) {
-    store.authMode = "register";
-  }
+  initLightbox();
+  showIntroVideo({ force: false });
 
   if (getQueryParam("demo") === "1") {
     await startDemoMode();
@@ -1907,7 +2640,13 @@ async function init() {
   }
 
   store.backend = new FirestoreBackend(firebaseConfig);
-  store.backend.onChange(handleSnapshotUpdate);
+  store.backend.onTastingsChange((list) => {
+    store.tastingsList = list;
+    if (!store.currentTastingId || (store.activeTab === "admin" && store.adminSubTab === "rounds")) {
+      render();
+    }
+  });
+  store.backend.onChange(handleRoomSnapshot);
   store.backend.onError((err) => {
     store.connectionError = err?.message || "Unbekannter Firestore-Fehler.";
     render();
@@ -1915,6 +2654,8 @@ async function init() {
 
   try {
     await store.backend.connect();
+    store.tastingsList = store.backend.getTastings();
+    await routeInitialView();
   } catch (err) {
     store.connectionError = err?.message || "Verbindung zu Firebase fehlgeschlagen.";
     render();

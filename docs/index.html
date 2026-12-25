@@ -3,13 +3,37 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#14100c" />
+  <meta name="theme-color" content="#FAF3E3" />
   <title>HopfenRunde – Biertasting</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍺</text></svg>" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <canvas id="confetti-canvas" aria-hidden="true"></canvas>
+
+  <!-- Full-screen Intro Splash Overlay -->
+  <div id="intro-overlay" class="intro-overlay hidden" role="dialog" aria-label="HopfenRunde Intro">
+    <div class="intro-stage">
+      <video id="intro-video" class="intro-video" playsinline webkit-playsinline preload="auto">
+        <source src="./assets/intro.mp4" type="video/mp4" />
+      </video>
+      <div class="intro-controls">
+        <button type="button" id="intro-sound-btn" class="btn btn-primary intro-sound-btn hidden">
+          🔊 Mit Ton abspielen
+        </button>
+        <button type="button" id="intro-skip-btn" class="btn btn-secondary">
+          Weiter zur App →
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Photo Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-label="Bierfoto">
+    <button type="button" id="lightbox-close" class="lightbox-close" aria-label="Schließen">✕</button>
+    <img id="lightbox-img" src="" alt="Bierfoto" />
+    <div id="lightbox-caption" class="lightbox-caption"></div>
+  </div>
 
   <div id="app" class="app-shell">
     <div class="loading-screen">
