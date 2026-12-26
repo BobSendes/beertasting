@@ -544,7 +544,7 @@ function renderFirebaseSetupGuide() {
   return `
     <main class="main-content" style="justify-content:center; padding-top: 24px;">
       <div style="text-align:center;">
-        <div class="retro-badge-ring">🍺</div>
+        <div class="retro-badge-ring"><img src="./assets/logo.webp" alt="HopfenRunde Logo" class="logo-img" /></div>
         <h1 class="retro-wordmark">HopfenRunde</h1>
         <p class="muted small" style="margin:0;">Verbinde dein kostenloses Firebase-Projekt.</p>
       </div>
@@ -634,7 +634,7 @@ function renderHubScreen() {
     ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus (nur dieser Browser)</div>` : ""}
     <main class="main-content" style="padding-top: 20px;">
       <div style="text-align:center;">
-        <div class="retro-badge-ring">🍺</div>
+        <div class="retro-badge-ring"><img src="./assets/logo.webp" alt="HopfenRunde Logo" class="logo-img" /></div>
         <h1 class="retro-wordmark">HopfenRunde</h1>
         <p class="muted small" style="margin:0 0 8px;">Tritt einer Biertasting-Runde bei oder starte eine neue!</p>
         <button type="button" id="replay-intro-btn" class="icon-chip">🎬 Intro abspielen</button>
@@ -743,7 +743,7 @@ function renderAuthScreen() {
       </div>
 
       <div style="text-align:center;">
-        <div class="retro-badge-ring">🍻</div>
+        <div class="retro-badge-ring"><img src="./assets/logo.webp" alt="HopfenRunde Logo" class="logo-img" /></div>
         <h1 class="retro-wordmark" style="font-size:1.55rem;">${esc(ev.title)}</h1>
         ${ev.description ? `<p class="muted small" style="margin: 4px 0 0;">${esc(ev.description)}</p>` : ""}
       </div>
@@ -818,7 +818,7 @@ function renderHeader() {
     ${store.backend?.mode === "demo" ? `<div class="demo-banner">🧪 Lokaler Demo-Modus (nur dieser Browser)</div>` : ""}
     <header class="topbar">
       <div class="brand">
-        <div class="brand-ring-mini">🍺</div>
+        <div class="brand-ring-mini"><img src="./assets/logo.webp" alt="HopfenRunde Logo" class="logo-img" /></div>
         <div class="brand-text">
           <div class="brand-title">${esc(event.title)}</div>
           <div class="brand-sub"><span class="status-dot ${dotClass}"></span>${esc(statusText)}</div>

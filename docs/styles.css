@@ -188,28 +188,35 @@ html, body {
   gap: 12px;
 }
 
-.beer-spinner {
-  font-size: 48px;
-  animation: clink 1.1s ease-in-out infinite;
+.logo-spinner {
+  animation: clink 1.2s ease-in-out infinite;
+}
+
+.logo-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transform: scale(1.06);
 }
 
 @keyframes clink {
-  0%, 100% { transform: rotate(-8deg) scale(1); }
-  50% { transform: rotate(8deg) scale(1.08); }
+  0%, 100% { transform: rotate(-6deg) scale(1); }
+  50% { transform: rotate(6deg) scale(1.06); }
 }
 
-/* Retro Ring Emblem (echoes intro rings!) */
+/* Retro Ring Emblem (uses custom HopfenRunde mascot logo!) */
 .retro-badge-ring {
-  width: 78px;
-  height: 78px;
+  width: 108px;
+  height: 108px;
   border-radius: 50%;
-  margin: 0 auto 8px;
-  background: radial-gradient(circle, #FFFDF8 0 34%, var(--gold) 35% 56%, var(--orange) 57% 78%, var(--terracotta) 79% 100%);
+  margin: 0 auto 10px;
+  background: var(--bg);
   border: 3px solid var(--ink);
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 32px;
   box-shadow: 0 4px 0 var(--ink);
 }
 
@@ -257,15 +264,15 @@ html, body {
 }
 
 .brand-ring-mini {
-  width: 36px;
-  height: 36px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
-  background: radial-gradient(circle, #FFFDF8 0 36%, var(--gold) 37% 60%, var(--orange) 61% 80%, var(--terracotta) 81% 100%);
+  background: var(--bg);
   border: 2px solid var(--ink);
+  overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 18px;
   flex-shrink: 0;
 }
 
